@@ -1,0 +1,232 @@
+// server.js
+// Run:
+//   npm init -y
+//   npm install express mongoose body-parser uuid
+//   node server.js
+//
+// Requires a running MongoDB (local or remote). Default connection: mongodb://localhost:27017/bank_demo
+
+const express = require('express');
+const bodyParser = require('body-parser');
+const mongoose = require('mongoose');
+const { v4: uuidv4 } = require('uuid');
+
+const app = express();
+app.use(bodyParser.json());
+
+// ---------- CONFIG ----------
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/bank_demo';
+const PORT = process.env.PORT || 5000;
+const REFUND_RETRY_MS = 500; // wait before retrying refund
+const REFUND_MAX_RETRIES = 3;
+
+// ---------- MONGOOSE MODELS ----------
+mongoose.set('strictQuery', true);
+mongoose.connect(MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true })
+  .then(()=> console.log('Connected to MongoDB'))
+  .catch(err=> { console.error('MongoDB connection error', err); process.exit(1); });
+
+const userSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  balance: { type: Number, required: true, default: 0 } // store minimal cents conversion in production
+}, { timestamps: true });
+
+const transferSchema = new mongoose.Schema({
+  transferId: { type: String, required: true, unique: true },
+  from: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  to: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  amount: { type: Number, required: true },
+  status: { type: String, enum: ['pending','debited','completed','failed_refunded','failed_needs_manual_reconciliation','duplicate'], default: 'pending' },
+  meta: { type: Object, default: {} },
+  error: { type: String, default: null }
+}, { timestamps: true });
+
+const User = mongoose.model('User', userSchema);
+const Transfer = mongoose.model('Transfer', transferSchema);
+
+// ---------- HELPERS ----------
+function validateAmount(a) {
+  return typeof a === 'number' && Number.isFinite(a) && a > 0;
+}
+
+async function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ---------- ROUTES ----------
+
+// Create user (for testing)
+app.post('/users', async (req, res) => {
+  try {
+    const { name, balance } = req.body;
+    if (!name) return res.status(400).json({ error: 'name required' });
+    const user = new User({ name, balance: Number(balance || 0) });
+    await user.save();
+    res.json(user);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get user + balance
+app.get('/users/:id', async (req, res) => {
+  try {
+    const u = await User.findById(req.params.id).lean();
+    if (!u) return res.status(404).json({ error: 'user not found' });
+    res.json(u);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get transfer status
+app.get('/transfers/:transferId', async (req, res) => {
+  try {
+    const t = await Transfer.findOne({ transferId: req.params.transferId }).lean();
+    if (!t) return res.status(404).json({ error: 'transfer not found' });
+    res.json(t);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/*
+  Core endpoint: POST /transfer
+  Body:
+    {
+      transferId: optional client-supplied idempotency key (string),
+      from: sender user id,
+      to: recipient user id,
+      amount: positive number
+    }
+*/
+app.post('/transfer', async (req, res) => {
+  const { transferId, from, to, amount } = req.body;
+  const idempotencyKey = transferId || uuidv4();
+
+  if (!from || !to) return res.status(400).json({ error: 'from and to required' });
+  if (from === to) return res.status(400).json({ error: 'from and to cannot be same' });
+  if (!validateAmount(amount)) return res.status(400).json({ error: 'amount must be a positive number' });
+
+  // Basic existence check
+  const [fromUser, toUser] = await Promise.all([
+    User.findById(from),
+    User.findById(to)
+  ]);
+  if (!fromUser) return res.status(404).json({ error: 'sender not found' });
+  if (!toUser) return res.status(404).json({ error: 'recipient not found' });
+
+  // Try to create a transfer record if not exists (idempotency)
+  let transfer;
+  try {
+    transfer = await Transfer.create({
+      transferId: idempotencyKey,
+      from, to, amount, status: 'pending', meta: { attemptAt: new Date() }
+    });
+  } catch (err) {
+    // If duplicate key error, return existing transfer status to ensure idempotency
+    if (err.code === 11000) {
+      const existing = await Transfer.findOne({ transferId: idempotencyKey }).lean();
+      return res.status(200).json({ message: 'duplicate_transfer', transfer: existing });
+    } else {
+      console.error('transfer create error', err);
+      return res.status(500).json({ error: 'could not create transfer record' });
+    }
+  }
+
+  // STEP 1: Atomically debit the sender: only succeed if balance >= amount
+  try {
+    const debitResult = await User.findOneAndUpdate(
+      { _id: from, balance: { $gte: amount } },   // atomic check + update
+      { $inc: { balance: -amount } },
+      { new: true } // return updated document
+    ).lean();
+
+    if (!debitResult) {
+      // Not enough funds or sender not found (shouldn't happen because we checked), mark transfer failed
+      await Transfer.findByIdAndUpdate(transfer._id, { status: 'failed_refunded', error: 'insufficient_funds' });
+      return res.status(400).json({ error: 'insufficient funds' });
+    }
+
+    // Mark transfer as debited
+    await Transfer.findByIdAndUpdate(transfer._id, { status: 'debited', meta: { debitedAt: new Date(), debitAfterBalance: debitResult.balance } });
+
+  } catch (err) {
+    console.error('Debit step error', err);
+    await Transfer.findByIdAndUpdate(transfer._id, { status: 'failed_needs_manual_reconciliation', error: 'debit_error' });
+    return res.status(500).json({ error: 'error during debit step' });
+  }
+
+  // STEP 2: Credit recipient
+  let creditSucceeded = false;
+  try {
+    const creditResult = await User.findByIdAndUpdate(
+      to,
+      { $inc: { balance: amount } },
+      { new: true }
+    ).lean();
+
+    if (!creditResult) {
+      throw new Error('recipient_not_found_on_credit');
+    }
+
+    creditSucceeded = true;
+    // mark completed
+    await Transfer.findByIdAndUpdate(transfer._id, { status: 'completed', meta: { creditedAt: new Date(), creditAfterBalance: creditResult.balance } });
+
+    return res.status(200).json({ message: 'transfer_completed', transferId: idempotencyKey });
+
+  } catch (creditErr) {
+    console.error('Credit step failed:', creditErr);
+
+    // Attempt compensating refund: re-credit the sender the debited amount
+    let refundSuccess = false;
+    let refundErrorMsg = null;
+
+    for (let attempt = 1; attempt <= REFUND_MAX_RETRIES; attempt++) {
+      try {
+        const refundResult = await User.findByIdAndUpdate(
+          from,
+          { $inc: { balance: amount } },
+          { new: true }
+        ).lean();
+
+        if (!refundResult) {
+          throw new Error('sender_not_found_on_refund');
+        }
+
+        refundSuccess = true;
+        // mark failed_refunded
+        await Transfer.findByIdAndUpdate(transfer._id, { status: 'failed_refunded', meta: { refundAt: new Date(), refundAfterBalance: refundResult.balance }, error: String(creditErr) });
+        break;
+      } catch (refundErr) {
+        refundErrorMsg = refundErr.message || String(refundErr);
+        console.error(`Refund attempt ${attempt} failed:`, refundErr);
+        await sleep(REFUND_RETRY_MS); // small backoff before retry
+      }
+    }
+
+    if (!refundSuccess) {
+      // If we cannot refund, mark transfer as needing manual reconciliation
+      await Transfer.findByIdAndUpdate(transfer._id, {
+        status: 'failed_needs_manual_reconciliation',
+        error: `credit_failed: ${String(creditErr)} | refund_failed: ${String(refundErrorMsg)}`
+      });
+      // In production: alert ops, create compensating ticket, etc.
+      return res.status(500).json({
+        error: 'credit_failed_and_refund_failed',
+        detail: 'Transfer requires manual reconciliation. Contact support.'
+      });
+    } else {
+      return res.status(500).json({ error: 'credit_failed_but_refunded', detail: 'Amount refunded to sender' });
+    }
+  }
+});
+
+// Health / quick info
+app.get('/', (req, res) => res.send('Bank Demo API running'));
+
+// ---------- Start server ----------
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+});
